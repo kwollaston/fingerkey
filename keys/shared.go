@@ -55,11 +55,12 @@ func (t *TPM) again(k Key, password, next []byte) (Key, error) {
 	}
 	out := Key{Public: k.Public}
 	err := t.loaded(k, func(c transport.TPM, p *parent, l loadedKey) error {
+		auth, more := p.using(password, both)
 		changed, err := tpm2.ObjectChangeAuth{
-			ObjectHandle: tpm2.AuthHandle{Handle: l.handle, Name: l.name, Auth: p.using(password, both)},
+			ObjectHandle: tpm2.AuthHandle{Handle: l.handle, Name: l.name, Auth: auth},
 			ParentHandle: tpm2.NamedHandle{Handle: p.handle, Name: p.name},
 			NewAuth:      tpm2.TPM2BAuth{Buffer: next},
-		}.Execute(c)
+		}.Execute(c, more...)
 		if err != nil {
 			return fmt.Errorf("another password for a key: %w", known(err))
 		}

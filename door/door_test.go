@@ -386,8 +386,6 @@ func TestChangedFingers(t *testing.T) {
 	p := w.program("Mail")
 	p.want("", open)
 	p.want("", add("a"))
-	// One that came with another password can't vouch for anything.
-	p.want("", request{Do: "add", Key: "b", Public: point, Private: []byte("mine"), Password: []byte("mine")})
 	p.want("", request{Do: "close"})
 	w.host.set(func() { w.host.fingers = []string{"left-thumb", "right-index-finger"} })
 	n := w.host.count()
@@ -395,10 +393,8 @@ func TestChangedFingers(t *testing.T) {
 	if a := p.say(request{Do: "hello", Program: "Mail"}); a.Why != Fingers {
 		t.Error(a.Why)
 	}
-	for range 20 { // whichever key it looks at
-		p.want(Password, request{Do: "trust", Password: []byte("mine")})
-	}
-	if w.keys.opened.Load() != 20 {
+	p.want(Password, request{Do: "trust", Password: []byte("mine")})
+	if w.keys.opened.Load() != 1 {
 		t.Error("the TPM didn't get to count it")
 	}
 	p.want(Fingers, open)
@@ -450,6 +446,35 @@ func TestMake(t *testing.T) {
 	if b, _ := os.ReadFile(w.d.Store.Path); string(b) != "{}" {
 		t.Errorf("left: %s", b)
 	}
+}
+
+// Whatever a program does with keys of its own, each guess at the password goes to the TPM, and the answers are the same.
+func TestGuessesAreCounted(t *testing.T) {
+	w := start(t)
+	p := w.program("Mail")
+	p.want("", open)
+	p.want("", add("honest"))
+	mine := func(key, password string) request {
+		return request{Do: "add", Key: key, Public: point, Private: []byte(password), Password: []byte(password)}
+	}
+	p.want("", mine("junk", "junk"))
+	p.want("", request{Do: "forget", Keys: []string{"honest"}}) // the program's password stays
+	for i, guess := range []string{"one", "two", string(pin)} {
+		p.want("", mine("t", guess))
+		a := p.say(request{Do: "trust", Password: []byte("not " + guess)})
+		if a.Error != Password || w.keys.opened.Load() != int64(i+1) {
+			t.Errorf("%q: %q, and the TPM saw %d", guess, a.Error, w.keys.opened.Load())
+		}
+	}
+	p.want("", request{Do: "trust", Password: pin}) // the TPM saw that one as well
+	if n := w.keys.opened.Load(); n != 4 {
+		t.Error(n)
+	}
+	// With the last key goes the password.
+	p.want("", request{Do: "forget", All: true})
+	p.want(Unknown, request{Do: "trust", Password: pin})
+	p.want("", mine("new", "new"))
+	p.want("", request{Do: "trust", Password: []byte("new")})
 }
 
 func TestFull(t *testing.T) {
@@ -529,7 +554,7 @@ func FuzzServe(f *testing.F) {
 	f.Fuzz(func(t *testing.T, in []byte) {
 		host := &pretendHost{fingers: []string{"a"}, answer: func(context.Context) error { return NoFinger }}
 		d := &Door{Keys: &pretendKeys{}, Host: host, Store: &Store{Path: path}, Now: func() time.Duration { return time.Hour }}
-		if err := d.Store.add("Mail", "a", Key{Ours: keys.Key{Public: point, Private: []byte("ours")}}, pin, host.fingers); err != nil {
+		if err := d.Store.add("Mail", "a", Key{Ours: keys.Key{Public: point, Private: []byte("ours")}}, &Program{Password: pin, Fingers: host.fingers}); err != nil {
 			t.Fatal(err)
 		}
 		here, there := net.Pipe()

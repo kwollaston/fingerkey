@@ -54,8 +54,8 @@ A program can keep its P-256 signing keys here, so that they're used only after 
 
 - **What's open is open for that connection only**, and ends with it. Another program that connects has to ask you itself. The time also runs while the computer sleeps.
 - **The message names the keys that it opens.** A program can call itself whatever it likes, but it can't show one name and open another's keys.
-- **The program's copies are for when the reader doesn't work.** Their password should come from a PIN. The TPM counts wrong ones, and refuses all for a while after too many, your finger's way too. All copies made here open with the password that came with the program's first key. The program should check that a new copy does.
-- **If a finger was added or taken away, the keys stay shut** until the program sends the password once.
+- **The program's copies are for when the reader doesn't work.** Their password should come from a PIN. The TPM counts wrong ones, and refuses all for a while after too many, your finger's way too. That only helps if the TPM's lockout password is set, which most Linux systems don't do: without it, a program that may use the TPM can set the count back, and guess on. All copies made here open with the password that came with the program's first key. The program should check that a new copy does.
+- **If a finger was added or taken away, the keys stay shut** until the program sends the password once. fprintd only gives the fingers' names, so one that was replaced under the same name isn't noticed. That takes your password too, as adding one does.
 - **After three wrong or refused tries in a row**, nothing is asked for two minutes.
 - **It only works on an encrypted disk (LUKS).** Otherwise whoever has the computer could start it from a USB stick and use the keys. `sudo fingerkey allow-any-disk` allows it anyway. Passkeys work on any disk, with that same risk.
 

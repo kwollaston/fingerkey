@@ -124,7 +124,7 @@ func serve(name string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := openDoor(ctx, who, uint32(uid), openTPM, secret); err != nil {
-		return err
+		log.Print("programs can't use their keys, but passkeys work: ", err)
 	}
 	log.Printf("ready, for %s, with %d passkeys", who.Username, len(store.All))
 	if err := ctaphid.NewServer(device, key).Run(ctx); ctx.Err() == nil {

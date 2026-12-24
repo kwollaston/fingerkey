@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"math/big"
+	"strings"
 	"testing"
 
 	"github.com/google/go-tpm/tpm2"
@@ -172,5 +173,51 @@ func TestMakeShared(t *testing.T) {
 	}
 	if !errors.Is(err, ErrLocked) || !errors.Is(tpm.Opens(theirs, password), ErrLocked) {
 		t.Error("guessing never ends:", err)
+	}
+}
+
+// tap is a TPM whose wires someone listens to.
+type tap struct {
+	transport.TPMCloser
+	heard *[]byte
+}
+
+func (t tap) Send(in []byte) ([]byte, error) {
+	out, err := t.TPMCloser.Send(in)
+	*t.heard = append(append(*t.heard, in...), out...)
+	return out, err
+}
+
+func TestListeningIn(t *testing.T) {
+	open := pretend(t)
+	var heard []byte
+	tpm := NewForPrograms(func() (transport.TPMCloser, error) {
+		c, err := open()
+		return tap{c, &heard}, err
+	}, []byte("the secret only root can read"))
+	for _, password := range []string{"no zero in it", "a\x00zero in it"} {
+		k := made(t, tpm, []byte(password), nil)
+		heard = nil
+		ours, err := tpm.Adopt(k, []byte(password))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := tpm.MakeShared([]byte(password)); err != nil {
+			t.Fatal(err)
+		}
+		digest := sha256.Sum256([]byte("a challenge"))
+		if _, err := tpm.SignBytes(ours, digest[:]); err != nil {
+			t.Fatal(err)
+		}
+		if err := tpm.Opens(k, []byte(password)); err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Contains(heard, tpm.password) {
+			t.Errorf("%q: the service's own password was sent as it is", password)
+		}
+		// go-tpm can't do without for one with a zero in it.
+		if got, want := bytes.Contains(heard, []byte(password)), strings.Contains(password, "\x00"); got != want {
+			t.Errorf("%q: heard it: %v", password, got)
+		}
 	}
 }

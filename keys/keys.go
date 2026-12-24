@@ -71,13 +71,13 @@ func (p *parent) session(password []byte, way tpm2.AuthOption) tpm2.Session {
 	return tpm2.HMAC(tpm2.TPMAlgSHA256, 16, tpm2.Auth(password), tpm2.Salted(p.handle, p.pub), way)
 }
 
-// using is session for a password that this package didn't make. One with a zero in it goes as it is: go-tpm would leave out what
-// comes after it.
-func (p *parent) using(password []byte, way tpm2.AuthOption) tpm2.Session {
+// using is session for a password that this package didn't make. One with a zero in it goes as it is, as go-tpm would leave out what
+// comes after it. Then more is a second session, which keeps the rest hidden.
+func (p *parent) using(password []byte, way tpm2.AuthOption) (auth tpm2.Session, more []tpm2.Session) {
 	if bytes.IndexByte(password, 0) >= 0 {
-		return tpm2.PasswordAuth(password)
+		return tpm2.PasswordAuth(password), []tpm2.Session{tpm2.HMAC(tpm2.TPMAlgSHA256, 16, tpm2.Salted(p.handle, p.pub), way)}
 	}
-	return p.session(password, way)
+	return p.session(password, way), nil
 }
 
 func known(err error) error {
@@ -208,15 +208,16 @@ func (t *TPM) loaded(k Key, f func(c transport.TPM, p *parent, l loadedKey) erro
 
 func (t *TPM) sign(k Key, password, digest []byte) (r, s *big.Int, err error) {
 	err = t.loaded(k, func(c transport.TPM, p *parent, l loadedKey) error {
+		auth, more := p.using(password, inOnly)
 		signed, err := tpm2.Sign{
-			KeyHandle: tpm2.AuthHandle{Handle: l.handle, Name: l.name, Auth: p.using(password, inOnly)},
+			KeyHandle: tpm2.AuthHandle{Handle: l.handle, Name: l.name, Auth: auth},
 			Digest:    tpm2.TPM2BDigest{Buffer: digest},
 			InScheme: tpm2.TPMTSigScheme{
 				Scheme:  tpm2.TPMAlgECDSA,
 				Details: tpm2.NewTPMUSigScheme(tpm2.TPMAlgECDSA, &tpm2.TPMSSchemeHash{HashAlg: tpm2.TPMAlgSHA256}),
 			},
 			Validation: tpm2.TPMTTKHashCheck{Tag: tpm2.TPMSTHashCheck, Hierarchy: tpm2.TPMRHNull},
-		}.Execute(c)
+		}.Execute(c, more...)
 		if err != nil {
 			return fmt.Errorf("signing: %w", known(err))
 		}

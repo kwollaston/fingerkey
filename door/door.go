@@ -354,7 +354,7 @@ func (v *visit) do(ctx context.Context, r request) (a answer, err error) {
 		return a, err
 
 	case "add", "make":
-		if !keyName.MatchString(r.Key) || len(r.Password) > 32 {
+		if !keyName.MatchString(r.Key) || len(r.Password) > 32 || r.Do == "add" && len(r.Password) == 0 {
 			return a, Bad
 		}
 		if !v.isOpen() {
@@ -363,44 +363,44 @@ func (v *visit) do(ctx context.Context, r request) (a answer, err error) {
 		if err := v.d.Host.Disk(); err != nil {
 			return a, err
 		}
-		fingers, err := v.d.Host.Fingers(ctx)
+		// Passwords are never compared here. That would be a way to guess one without the TPM counting.
+		p, err := s.program(v.program)
 		if err != nil {
 			return a, err
 		}
+		if p == nil && len(r.Password) == 0 {
+			return a, Bad
+		}
+		var ours keys.Key
 		if r.Do == "add" {
-			if len(r.Password) == 0 {
-				return a, Bad
+			ours, err = v.d.Keys.Adopt(keys.Key{Public: r.Public, Private: r.Private}, r.Password)
+		} else {
+			// Every copy made here opens with the password that the program's first key came with.
+			password := r.Password
+			if p != nil {
+				password = p.Password
 			}
-			theirs := keys.Key{Public: r.Public, Private: r.Private}
-			ours, err := v.d.Keys.Adopt(theirs, r.Password)
-			if err != nil {
-				return a, err
-			}
-			if a.Point, err = ours.Point(); err != nil {
-				return a, err
-			}
-			return a, s.add(v.program, r.Key, Key{Ours: ours, Theirs: theirs}, r.Password, fingers)
+			var theirs keys.Key
+			ours, theirs, err = v.d.Keys.MakeShared(password)
+			a.Public, a.Private = theirs.Public, theirs.Private
 		}
-		// Every copy opens with the password that the program's first key came with. Whether another one is the same isn't said, as
-		// that would be a way to guess it.
-		password, err := s.password(v.program)
-		if err != nil {
-			return a, err
-		}
-		if password == nil {
-			if password = r.Password; len(password) == 0 {
-				return a, Bad
-			}
-		}
-		ours, theirs, err := v.d.Keys.MakeShared(password)
 		if err != nil {
 			return a, err
 		}
 		if a.Point, err = ours.Point(); err != nil {
 			return a, err
 		}
-		a.Public, a.Private = theirs.Public, theirs.Private
-		return a, s.add(v.program, r.Key, Key{Ours: ours, Theirs: theirs}, password, fingers)
+		var fresh *Program
+		if p == nil {
+			fresh = &Program{Password: r.Password}
+			if fresh.Fingers, err = v.d.Host.Fingers(ctx); err != nil {
+				return a, err
+			}
+			if _, fresh.Check, err = v.d.Keys.MakeShared(r.Password); err != nil {
+				return a, err
+			}
+		}
+		return a, s.add(v.program, r.Key, Key{Ours: ours}, fresh)
 
 	case "hold":
 		if len(r.Keys) == 0 || r.Seconds < 0 {
@@ -438,11 +438,14 @@ func (v *visit) do(ctx context.Context, r request) (a answer, err error) {
 		if len(fingers) == 0 {
 			return a, NoReader
 		}
-		k, err := s.checkable(v.program)
+		p, err := s.program(v.program)
 		if err != nil {
 			return a, err
 		}
-		if err := v.d.Keys.Opens(*k, r.Password); err != nil {
+		if p == nil {
+			return a, Unknown
+		}
+		if err := v.d.Keys.Opens(p.Check, r.Password); err != nil {
 			return a, err
 		}
 		return a, s.trust(v.program, fingers)

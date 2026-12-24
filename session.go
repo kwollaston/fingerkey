@@ -158,7 +158,10 @@ func (n *notice) close() {
 	n.in.Close()
 	late := time.AfterFunc(2*time.Second, func() { _ = n.cmd.Process.Kill() })
 	defer late.Stop()
-	<-n.ended
+	select {
+	case <-n.ended:
+	case <-time.After(4 * time.Second): // someone else holds on to what it writes to
+	}
 }
 
 // show is the part that runs as them. What to say comes in line by line, and the message goes when there's no more.
@@ -208,6 +211,8 @@ func show() error {
 		}
 	}()
 	var w words
+	var shown time.Time
+	atOnce := 0
 	for first := true; ; first = false {
 	wait:
 		for {
@@ -244,13 +249,21 @@ func show() error {
 				if why != 1 { // they closed it, which is a no
 					return nil
 				}
-				break wait // it only went by itself: again, as long as a finger is waited for
+				// It only went by itself: again, as long as a finger is waited for. But not if this desktop never lets it stay.
+				if atOnce++; time.Since(shown) > time.Second {
+					atOnce = 0
+				}
+				if atOnce == 3 {
+					return nil
+				}
+				break wait
 			}
 		}
 		hints := map[string]dbus.Variant{"urgency": dbus.MakeVariant(byte(2)), "transient": dbus.MakeVariant(true)}
 		if err := desktop.Call(name+".Notify", 0, "Fingerprint", id, "fingerprint", w.Title, plain(w.Text), []string{}, hints, int32(0)).Store(&id); err != nil {
 			return err
 		}
+		shown = time.Now()
 		if first {
 			fmt.Println("shown")
 		}
