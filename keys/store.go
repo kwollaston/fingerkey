@@ -4,13 +4,11 @@ package keys
 
 import (
 	"bytes"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 	"slices"
 	"syscall"
 	"time"
@@ -96,37 +94,4 @@ func (s *Store) Remove(id []byte) error {
 	return s.change(func(all []Passkey) []Passkey {
 		return slices.DeleteFunc(all, func(o Passkey) bool { return bytes.Equal(o.ID, id) })
 	})
-}
-
-// WriteFile writes a file for root alone, whole or not at all, also when the power goes.
-func WriteFile(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".new-*") // 0600
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(data); err == nil {
-		err = f.Sync()
-	}
-	if e := f.Close(); err == nil {
-		err = e
-	}
-	if err != nil {
-		return err
-	}
-	return os.Rename(f.Name(), path)
-}
-
-// Secret is the secret in a file, made the first time.
-func Secret(path string) ([]byte, error) {
-	b, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		b = make([]byte, 32)
-		_, _ = rand.Read(b)
-		return b, WriteFile(path, b)
-	}
-	if err == nil && len(b) != 32 {
-		err = errors.New(path + " isn't what it should be")
-	}
-	return b, err
 }

@@ -6,6 +6,8 @@
 // It's a service that runs as root, and that's what makes the finger count. The keys in the TPM need a password, only root can
 // read what that's made from, and this uses them only after fprintd said that the finger is right. So a program that runs as the
 // person can ask, as with any security key, but it can't sign.
+//
+// Programs can keep keys here too, and have them used the same way (door/).
 package main
 
 import (
@@ -21,6 +23,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -29,12 +32,14 @@ import (
 
 	"github.com/kwollaston/fingerkey/ctap2"
 	"github.com/kwollaston/fingerkey/ctaphid"
+	"github.com/kwollaston/fingerkey/disk"
 	"github.com/kwollaston/fingerkey/finger"
 	"github.com/kwollaston/fingerkey/hid"
 	"github.com/kwollaston/fingerkey/keys"
 )
 
 const (
+	version = "0.2.0"
 	folder  = "/var/lib/fingerkey"
 	waitFor = 25 * time.Second
 	tries   = 3
@@ -44,7 +49,7 @@ func main() {
 	log.SetFlags(0)
 	log.SetPrefix("fingerkey: ")
 	flag.Usage = func() {
-		fmt.Fprint(os.Stderr, "sudo fingerkey list          the passkeys on this computer\nsudo fingerkey remove <id>   take one away\n")
+		fmt.Fprint(os.Stderr, "sudo fingerkey list          the passkeys on this computer\nsudo fingerkey remove <id>   take one away\nsudo fingerkey allow-any-disk [no]\n                             let programs keep keys here without disk encryption, or not\nfingerkey version\n")
 	}
 	who := flag.String("user", "", "whose fingers count (for the service)")
 	flag.Parse()
@@ -58,6 +63,22 @@ func main() {
 		err = list()
 	case "remove":
 		err = remove(flag.Arg(1))
+	case "allow-any-disk":
+		switch flag.Arg(1) {
+		case "":
+			err = allowAnyDisk(true)
+		case "no":
+			err = allowAnyDisk(false)
+		default:
+			flag.Usage()
+			os.Exit(2)
+		}
+	case "encrypted": // for install.sh
+		if yes, err := disk.Encrypted(folder); !yes || err != nil {
+			os.Exit(1)
+		}
+	case "version":
+		fmt.Println(version)
 	default:
 		flag.Usage()
 		os.Exit(2)
@@ -87,8 +108,11 @@ func serve(name string) error {
 	if err != nil {
 		return err
 	}
-	tpm := keys.New(func() (transport.TPMCloser, error) { return linuxtpm.Open("/dev/tpmrm0") }, secret)
-	key, err := ctap2.New(tpm, store, func(ctx context.Context, what string) error { return ask(ctx, who, uint32(uid), what) })
+	openTPM := func() (transport.TPMCloser, error) { return linuxtpm.Open("/dev/tpmrm0") }
+	tpm := keys.New(openTPM, secret)
+	key, err := ctap2.New(tpm, store, func(ctx context.Context, what string) error {
+		return ask(ctx, who, uint32(uid), words{what, "Put your finger on the reader."})
+	})
 	if err != nil {
 		return err
 	}
@@ -99,6 +123,9 @@ func serve(name string) error {
 	defer device.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if err := openDoor(ctx, who, uint32(uid), openTPM, secret); err != nil {
+		return err
+	}
 	log.Printf("ready, for %s, with %d passkeys", who.Username, len(store.All))
 	if err := ctaphid.NewServer(device, key).Run(ctx); ctx.Err() == nil {
 		return err
@@ -108,14 +135,21 @@ func serve(name string) error {
 
 func storeOf(who *user.User) string { return filepath.Join(folder, "passkeys-"+who.Uid) }
 
+// asking is held while a message is shown: with two, a finger meant for one could count for the other.
+var asking sync.Mutex
+
 // ask says what a finger is for, and waits for theirs.
-func ask(ctx context.Context, who *user.User, uid uint32, what string) error {
+func ask(ctx context.Context, who *user.User, uid uint32, what words) error {
+	if !asking.TryLock() {
+		return finger.ErrBusy
+	}
+	defer asking.Unlock()
 	ctx, stop := context.WithTimeout(ctx, waitFor)
 	defer stop()
 	if err := atComputer(ctx, uid); err != nil {
 		return err
 	}
-	n, err := tell(who, words{what, "Put your finger on the reader."})
+	n, err := tell(who, what)
 	if err != nil {
 		return err
 	}
@@ -146,7 +180,7 @@ func ask(ctx context.Context, who *user.User, uid uint32, what string) error {
 			}
 			return err
 		}
-		err := finger.Check(ctx, who.Username, func(hint string) { n.say(words{what, hint}) })
+		err := finger.Check(ctx, who.Username, func(hint string) { n.say(words{what.Title, hint}) })
 		switch {
 		case ctx.Err() == context.DeadlineExceeded:
 			return notYet(ctap2.ErrNoAnswer)
@@ -154,7 +188,7 @@ func ask(ctx context.Context, who *user.User, uid uint32, what string) error {
 			if try == tries {
 				return ctap2.ErrWrongFinger
 			}
-			n.say(words{what, "That finger isn’t known here. Try again."})
+			n.say(words{what.Title, "That finger isn’t known here. Try again."})
 		case err != nil:
 			return notYet(err)
 		default:
@@ -204,7 +238,11 @@ func list() error {
 		}
 		return nil
 	})
-	if err == nil && count == 0 {
+	if err != nil {
+		return err
+	}
+	programs, err := listPrograms()
+	if err == nil && count+programs == 0 {
 		fmt.Println("There are no passkeys on this computer yet.")
 	}
 	return err

@@ -1,8 +1,8 @@
 #!/bin/bash
 # Makes this computer's fingerprint reader a security key, for the person who runs this:
 #   sudo ./install.sh            also to update
-#   sudo ./install.sh --remove   takes it off again, and keeps the passkeys
-#   sudo ./install.sh --forget   takes it off, and the passkeys with it
+#   sudo ./install.sh --remove   takes it off again, and keeps the keys
+#   sudo ./install.sh --forget   takes it off, and the keys with it
 set -euo pipefail
 cd "$(dirname "$0")"
 unit=/etc/systemd/system/fingerkey.service
@@ -16,9 +16,9 @@ case "${1:-}" in
 	systemctl daemon-reload
 	if [ "$1" = --forget ]; then
 		rm -rf /var/lib/fingerkey
-		echo "It's off this computer, and so are its passkeys. Remove them at the sites too."
+		echo "It's off this computer, and so are its keys. Remove the passkeys at the sites too."
 	else
-		echo "It's off this computer. The passkeys are still in /var/lib/fingerkey, for if you install it again."
+		echo "It's off this computer. The keys are still in /var/lib/fingerkey, for if you install it again."
 	fi
 	exit 0
 	;;
@@ -54,3 +54,6 @@ if ! systemctl is-active -q fingerkey; then
 	exit 1
 fi
 echo "The fingerprint reader is a security key now, for $who. Sites see it when they ask for a passkey."
+if ! /usr/local/bin/fingerkey encrypted; then
+	echo "The disk isn't encrypted, as far as this can tell, so programs can't keep their keys here. To allow it anyway: sudo fingerkey allow-any-disk"
+fi

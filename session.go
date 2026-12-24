@@ -27,6 +27,7 @@ const logind = "org.freedesktop.login1"
 var (
 	errAway   = errors.New("they aren't the one using this computer now")
 	errLocked = errors.New("the screen is locked")
+	errUnseen = errors.New("the message couldn't be shown")
 )
 
 // atComputer is nil if theirs is the session on the screen, and it isn't locked. A finger for the lock screen, or someone
@@ -143,10 +144,10 @@ func tell(who *user.User, w words) (*notice, error) {
 		if line == "locked\n" {
 			return nil, errLocked
 		}
-		return nil, errors.New("the message couldn't be shown")
+		return nil, errUnseen
 	case <-time.After(5 * time.Second):
 		n.close()
-		return nil, errors.New("their desktop doesn't answer")
+		return nil, fmt.Errorf("%w: their desktop doesn't answer", errUnseen)
 	}
 }
 

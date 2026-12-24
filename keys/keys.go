@@ -4,6 +4,7 @@
 package keys
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/hmac"
@@ -24,8 +25,15 @@ type Key struct {
 	Private []byte `json:"private"`
 }
 
-// ErrGone is for a key this TPM can't open: it was cleared, or the key is another computer's.
-var ErrGone = errors.New("this computer's TPM no longer has this key")
+var (
+	// ErrGone is for a key this TPM can't open: it was cleared, or the key is another computer's.
+	ErrGone = errors.New("this computer's TPM no longer has this key")
+	// ErrPassword is for a key's wrong password, which the TPM counts. ErrLocked is for when it had too many: then it refuses the
+	// right one too, for a while.
+	ErrPassword = errors.New("that isn't the key's password")
+	ErrLocked   = errors.New("the TPM had too many wrong passwords, and takes none for now")
+	ErrKind     = errors.New("that isn't a signing key made in this TPM")
+)
 
 type TPM struct {
 	Open func() (transport.TPMCloser, error)
@@ -36,8 +44,17 @@ type TPM struct {
 
 // New uses the TPM that open opens, with a key password made from secret.
 func New(open func() (transport.TPMCloser, error), secret []byte) *TPM {
+	return withPassword(open, secret, "fingerkey: the password of a key, 1")
+}
+
+// NewForPrograms is New for the keys of programs (shared.go), which have another password than passkeys.
+func NewForPrograms(open func() (transport.TPMCloser, error), secret []byte) *TPM {
+	return withPassword(open, secret, "fingerkey: the password of a program's key, 1")
+}
+
+func withPassword(open func() (transport.TPMCloser, error), secret []byte, what string) *TPM {
 	m := hmac.New(sha256.New, secret)
-	m.Write([]byte("fingerkey: the password of a key, 1"))
+	m.Write([]byte(what))
 	// In letters, as it may not have a zero in it: go-tpm 0.9.8 leaves out what comes after one (hmacKeyFromAuthValue), and the
 	// TPM then refuses it. That would go wrong on one computer in eight.
 	return &TPM{Open: open, password: []byte(base64.RawURLEncoding.EncodeToString(m.Sum(nil)[:24]))}
@@ -52,6 +69,25 @@ type parent struct {
 // session shows the TPM that the password is known without sending it: on some computers the way there can be listened to.
 func (p *parent) session(password []byte, way tpm2.AuthOption) tpm2.Session {
 	return tpm2.HMAC(tpm2.TPMAlgSHA256, 16, tpm2.Auth(password), tpm2.Salted(p.handle, p.pub), way)
+}
+
+// using is session for a password that this package didn't make. One with a zero in it goes as it is: go-tpm would leave out what
+// comes after it.
+func (p *parent) using(password []byte, way tpm2.AuthOption) tpm2.Session {
+	if bytes.IndexByte(password, 0) >= 0 {
+		return tpm2.PasswordAuth(password)
+	}
+	return p.session(password, way)
+}
+
+func known(err error) error {
+	switch {
+	case errors.Is(err, tpm2.TPMRCAuthFail), errors.Is(err, tpm2.TPMRCBadAuth):
+		return ErrPassword
+	case errors.Is(err, tpm2.TPMRCLockout):
+		return ErrLocked
+	}
+	return err
 }
 
 var (
@@ -99,7 +135,9 @@ var template = tpm2.TPMTPublic{
 }
 
 // Make makes a key.
-func (t *TPM) Make() (Key, *ecdsa.PublicKey, error) {
+func (t *TPM) Make() (Key, *ecdsa.PublicKey, error) { return t.make(template) }
+
+func (t *TPM) make(template tpm2.TPMTPublic) (Key, *ecdsa.PublicKey, error) {
 	var k Key
 	err := t.with(func(c transport.TPM, p *parent) error {
 		made, err := tpm2.Create{
@@ -138,15 +176,24 @@ func (k Key) public() (*ecdsa.PublicKey, error) {
 
 // Sign signs a SHA-256 sum: r and s.
 func (t *TPM) Sign(k Key, digest []byte) (r, s *big.Int, err error) {
+	return t.sign(k, t.password, digest)
+}
+
+type loadedKey struct {
+	handle tpm2.TPMHandle
+	name   tpm2.TPM2BName
+}
+
+func (t *TPM) loaded(k Key, f func(c transport.TPM, p *parent, l loadedKey) error) error {
 	pub, err := tpm2.Unmarshal[tpm2.TPM2BPublic](k.Public)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
 	private, err := tpm2.Unmarshal[tpm2.TPM2BPrivate](k.Private)
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	err = t.with(func(c transport.TPM, p *parent) error {
+	return t.with(func(c transport.TPM, p *parent) error {
 		loaded, err := tpm2.Load{
 			ParentHandle: tpm2.AuthHandle{Handle: p.handle, Name: p.name, Auth: p.session(nil, both)},
 			InPublic:     *pub, InPrivate: *private,
@@ -155,8 +202,14 @@ func (t *TPM) Sign(k Key, digest []byte) (r, s *big.Int, err error) {
 			return fmt.Errorf("%w: %v", ErrGone, err)
 		}
 		defer tpm2.FlushContext{FlushHandle: loaded.ObjectHandle}.Execute(c)
+		return f(c, p, loadedKey{loaded.ObjectHandle, loaded.Name})
+	})
+}
+
+func (t *TPM) sign(k Key, password, digest []byte) (r, s *big.Int, err error) {
+	err = t.loaded(k, func(c transport.TPM, p *parent, l loadedKey) error {
 		signed, err := tpm2.Sign{
-			KeyHandle: tpm2.AuthHandle{Handle: loaded.ObjectHandle, Name: loaded.Name, Auth: p.session(t.password, inOnly)},
+			KeyHandle: tpm2.AuthHandle{Handle: l.handle, Name: l.name, Auth: p.using(password, inOnly)},
 			Digest:    tpm2.TPM2BDigest{Buffer: digest},
 			InScheme: tpm2.TPMTSigScheme{
 				Scheme:  tpm2.TPMAlgECDSA,
@@ -165,7 +218,7 @@ func (t *TPM) Sign(k Key, digest []byte) (r, s *big.Int, err error) {
 			Validation: tpm2.TPMTTKHashCheck{Tag: tpm2.TPMSTHashCheck, Hierarchy: tpm2.TPMRHNull},
 		}.Execute(c)
 		if err != nil {
-			return fmt.Errorf("signing: %w", err)
+			return fmt.Errorf("signing: %w", known(err))
 		}
 		sig, err := signed.Signature.Signature.ECDSA()
 		if err != nil {
